@@ -1,0 +1,42 @@
+[project]
+name = "anda-workspace"
+version = "0.1.0"
+description = "Programs as graphs (Python port of anda-ts)"
+requires-python = ">=3.12"
+dependencies = ["anda", "anda-shared", "anda-counter", "anda-countdown", "anda-doubler"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "pyright>=1.1.380", "ruff>=0.6"]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["packages/*", "examples/*"]
+
+[tool.uv.sources]
+anda = { workspace = true }
+anda-shared = { workspace = true }
+anda-counter = { workspace = true }
+anda-countdown = { workspace = true }
+anda-doubler = { workspace = true }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["packages", "examples"]
+addopts = "--import-mode=importlib"
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+reportUnnecessaryTypeIgnoreComment = true
+include = ["packages", "examples"]
+exclude = ["**/.venv"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
