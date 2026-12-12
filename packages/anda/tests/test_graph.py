@@ -1,10 +1,25 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from enum import StrEnum
 from typing import Any
 
 import pytest
-from anda import END, BuildError, Graph, Node, NodeFn, NodeResult, node
+from anda import (
+    END,
+    BuildError,
+    Cursor,
+    Graph,
+    Next,
+    Node,
+    NodeFn,
+    NodeResult,
+    Paused,
+    StepResult,
+    node,
+)
+from anda import Done as StepDone
 
 
 class Done(StrEnum):
@@ -367,3 +382,232 @@ class TestValidate:
             ("noPathToEnd", "self"),
         ]
         assert g.validate() == g.validate()
+
+
+def abc_graph(*, crash_on_b: bool = False) -> Graph[list[str], None]:
+    def b_node() -> NodeFn[list[str], None, Done]:
+        def run(trace: list[str], _env: None) -> tuple[list[str], Done]:
+            if crash_on_b:
+                raise RuntimeError("process killed")
+            return [*trace, "b"], Done.DONE
+
+        return run
+
+    return Graph(
+        "a",
+        {
+            "a": node(lambda: tag_node("a"), {Done.DONE: "b"}, outcomes=Done),
+            "b": node(b_node, {Done.DONE: "c"}, outcomes=Done),
+            "c": node(lambda: tag_node("c"), {Done.DONE: END}, outcomes=Done),
+        },
+    )
+
+
+def count_graph(target: int) -> Graph[int, None]:
+    return Graph(
+        "count",
+        {
+            "count": node(
+                lambda: count_to_node(target),
+                {Loop.AGAIN: "count", Loop.FINISHED: END},
+                outcomes=Loop,
+            )
+        },
+    )
+
+
+class TestRecovery:
+    async def test_cursor_and_step_advance_one_node_at_a_time(self) -> None:
+        g = abc_graph()
+        c0 = g.cursor([])
+        assert c0 == Cursor("a", [], 0)
+
+        s1 = await g.step(c0, None)
+        assert s1 == Next(Cursor("b", ["a"], 1), "a", "Done")
+        assert isinstance(s1, Next)
+
+        s2 = await g.step(s1.cursor, None)
+        assert s2 == Next(Cursor("c", ["a", "b"], 2), "b", "Done")
+        assert isinstance(s2, Next)
+
+        s3 = await g.step(s2.cursor, None)
+        assert isinstance(s3, StepDone)
+        assert (s3.exit.state, s3.exit.last_node, s3.exit.outcome, s3.exit.steps) == (
+            ["a", "b", "c"],
+            "c",
+            "Done",
+            3,
+        )
+
+    async def test_recovers_from_a_json_checkpoint_after_a_mid_node_crash(self) -> None:
+        stored: str | None = None
+
+        def save(res: StepResult[list[str]]) -> None:
+            nonlocal stored
+            stored = None if isinstance(res, StepDone) else json.dumps(vars_of(res.cursor))
+
+        g1 = abc_graph(crash_on_b=True)
+        with pytest.raises(RuntimeError, match="process killed"):
+            await g1.resume(g1.cursor([]), None, on_step=save)
+
+        # The failed node did not checkpoint: the cursor still points at 'b', after 'a'.
+        assert stored is not None
+        recovered = Cursor(**json.loads(stored))
+        assert recovered == Cursor("b", ["a"], 1)
+
+        # A new process rebuilds the graph and resumes from the stored cursor.
+        seen: list[StepResult[list[str]]] = []
+
+        def record(res: StepResult[list[str]]) -> None:
+            seen.append(res)
+            save(res)
+
+        final = await abc_graph().resume(recovered, None, on_step=record)
+        assert isinstance(final, StepDone)
+        assert final.exit.state == ["a", "b", "c"]
+        assert final.exit.steps == 3
+        assert stored is None
+        assert [r.exit.last_node if isinstance(r, StepDone) else r.last_node for r in seen] == [
+            "b",
+            "c",
+        ]
+
+    async def test_resume_pauses_when_stop_is_already_set(self) -> None:
+        g = count_graph(1)
+        stop = asyncio.Event()
+        stop.set()
+        start = g.cursor(10)
+        assert await g.resume(start, None, stop=stop) == Paused(start)
+
+    async def test_resume_commits_a_node_that_sets_stop_then_pauses(self) -> None:
+        stop = asyncio.Event()
+
+        def a_node() -> NodeFn[int, None, Done]:
+            def run(n: int, _env: None) -> tuple[int, Done]:
+                stop.set()
+                return n + 1, Done.DONE
+
+            return run
+
+        g = Graph[int, None](
+            "a",
+            {
+                "a": node(a_node, {Done.DONE: "b"}, outcomes=Done),
+                "b": node(
+                    lambda: lambda n, _env: (n + 10, Done.DONE),
+                    {Done.DONE: END},
+                    outcomes=Done,
+                ),
+            },
+        )
+        checkpoints: list[Cursor[int]] = []
+
+        def record(res: StepResult[int]) -> None:
+            if isinstance(res, Next):
+                checkpoints.append(res.cursor)
+
+        paused = await g.resume(g.cursor(0), None, stop=stop, on_step=record)
+        assert paused == Paused(Cursor("b", 1, 1))
+        assert checkpoints == [Cursor("b", 1, 1)]
+        assert isinstance(paused, Paused)
+
+        resumed = await g.resume(paused.cursor, None)
+        assert isinstance(resumed, StepDone)
+        assert (resumed.exit.state, resumed.exit.steps) == (11, 2)
+
+    async def test_resume_returns_done_even_if_stopped_in_the_final_node(self) -> None:
+        stop = asyncio.Event()
+
+        def last() -> NodeFn[int, None, Done]:
+            def run(n: int, _env: None) -> tuple[int, Done]:
+                stop.set()
+                return n + 1, Done.DONE
+
+            return run
+
+        g = Graph[int, None]("last", {"last": node(last, {Done.DONE: END}, outcomes=Done)})
+        observed: list[StepResult[int]] = []
+
+        def record(res: StepResult[int]) -> bool:
+            observed.append(res)
+            return False
+
+        res = await g.resume(g.cursor(5), None, stop=stop, on_step=record)
+        assert isinstance(res, StepDone)
+        assert res.exit.state == 6
+        assert len(observed) == 1
+        assert isinstance(observed[0], StepDone)
+
+    async def test_resume_respects_max_steps_and_on_step_returning_false(self) -> None:
+        g = count_graph(5)
+
+        assert await g.resume(g.cursor(0), None, max_steps=0) == Paused(Cursor("count", 0, 0))
+
+        part1 = await g.resume(g.cursor(0), None, max_steps=2)
+        assert part1 == Paused(Cursor("count", 2, 2))
+        assert isinstance(part1, Paused)
+
+        # Pause via an async hook returning False after one more step.
+        events: list[str] = []
+
+        async def pause(res: StepResult[int]) -> bool:
+            await asyncio.sleep(0)
+            assert isinstance(res, Next)
+            events.append(f"step:{res.cursor.steps}")
+            return False
+
+        part2 = await g.resume(part1.cursor, None, on_step=pause)
+        assert events == ["step:3"]
+        assert part2 == Paused(Cursor("count", 3, 3))
+        assert isinstance(part2, Paused)
+
+        part3 = await g.resume(part2.cursor, None)
+        assert isinstance(part3, StepDone)
+        assert (part3.exit.state, part3.exit.outcome, part3.exit.steps) == (5, "Finished", 5)
+
+    async def test_step_and_resume_reject_unknown_cursor_nodes(self) -> None:
+        g = count_graph(1)
+        stale = Cursor("removed", 0, 1)
+        with pytest.raises(ValueError, match="unknown node 'removed'"):
+            await g.step(stale, None)
+        with pytest.raises(ValueError, match="unknown node 'removed'"):
+            await g.resume(stale, None, max_steps=0)
+
+    async def test_a_failed_load_is_retried_on_the_next_step(self) -> None:
+        attempts = 0
+
+        async def flaky() -> NodeFn[int, None, Loop]:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ImportError("import failed")
+            return count_to_node(1)
+
+        g = Graph[int, None](
+            "a", {"a": node(flaky, {Loop.AGAIN: "a", Loop.FINISHED: END}, outcomes=Loop)}
+        )
+        with pytest.raises(ImportError, match="import failed"):
+            await g.resume(g.cursor(0), None)
+        res = await g.resume(g.cursor(0), None)
+        assert isinstance(res, StepDone)
+        assert (res.exit.state, res.exit.steps) == (1, 1)
+        assert attempts == 2
+
+    @pytest.mark.parametrize("max_steps", [-1, 1.5, True, "2"])
+    async def test_resume_rejects_an_invalid_max_steps(self, max_steps: Any) -> None:
+        g = count_graph(1)
+        with pytest.raises(ValueError, match="max_steps"):
+            await g.resume(g.cursor(0), None, max_steps=max_steps)
+
+    @pytest.mark.parametrize("steps", [None, "1", -1, 1.5, True])
+    async def test_step_and_resume_reject_cursors_with_invalid_steps(self, steps: Any) -> None:
+        g = count_graph(1)
+        bad = Cursor("count", 0, steps)
+        with pytest.raises(ValueError, match="invalid cursor steps"):
+            await g.step(bad, None)
+        with pytest.raises(ValueError, match="invalid cursor steps"):
+            await g.resume(bad, None)
+
+
+def vars_of(cursor: Cursor[list[str]]) -> dict[str, Any]:
+    return {"node": cursor.node, "state": cursor.state, "steps": cursor.steps}

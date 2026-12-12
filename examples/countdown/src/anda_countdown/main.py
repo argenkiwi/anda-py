@@ -1,38 +1,13 @@
+"""Entrypoint only: build the environment, run the graph."""
+
 from __future__ import annotations
 
 import asyncio
-from typing import Final
 
-from anda import END, Graph, node
-from anda_shared import StartOutcome, SystemEnv, start_node
+from anda_shared import SystemEnv
 
-from .nodes.step import StepEnv, StepOutcome, step_node
+from .graph import countdown_graph
 from .state import State
-
-TICK_S: Final = 1.0
-
-
-def countdown_graph() -> Graph[State, StepEnv]:
-    return Graph(
-        "start",
-        {
-            "start": node(
-                lambda: start_node(),
-                {
-                    StartOutcome.EMPTY: "step",
-                    StartOutcome.VALID: "step",
-                    StartOutcome.INVALID: "start",
-                    StartOutcome.IO_ERROR: END,
-                },
-                outcomes=StartOutcome,
-            ),
-            "step": node(
-                lambda: step_node(TICK_S),
-                {StepOutcome.CONTINUE: "step", StepOutcome.DONE: END},
-                outcomes=StepOutcome,
-            ),
-        },
-    )
 
 
 async def main() -> None:

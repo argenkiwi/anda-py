@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from anda import settle
-from anda_doubler.main import doubler_graph
+from anda_doubler.graph import doubler_graph
 from anda_doubler.nodes.diff import diff_node
 from anda_doubler.nodes.remember import remember_node
 from anda_doubler.state import State

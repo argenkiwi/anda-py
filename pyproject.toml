@@ -24,14 +24,16 @@ anda-doubler = { workspace = true }
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-testpaths = ["packages", "examples"]
+testpaths = ["packages", "examples", "scripts"]
+pythonpath = ["scripts"]
 addopts = "--import-mode=importlib"
 
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 reportUnnecessaryTypeIgnoreComment = true
-include = ["packages", "examples"]
+include = ["packages", "examples", "scripts"]
+extraPaths = ["scripts"]
 exclude = ["**/.venv"]
 
 [tool.ruff]

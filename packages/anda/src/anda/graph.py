@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
@@ -11,7 +12,21 @@ from typing import Any, Final, Literal, cast
 from .describe import Description, NodeDescription, Problem
 from .describe import validate as validate_description
 from .mermaid import to_mermaid as render_mermaid
-from .types import BuildError, Exit, NodeFn, NodeLike, NodeLoader, NodeResult
+from .types import (
+    BuildError,
+    Cursor,
+    Done,
+    Exit,
+    Next,
+    NodeFn,
+    NodeLike,
+    NodeLoader,
+    NodeResult,
+    OnStep,
+    Paused,
+    ResumeResult,
+    StepResult,
+)
 
 __all__ = ["END", "End", "Graph", "NodeDef", "node", "settle"]
 
@@ -72,6 +87,11 @@ class _Slot[S, E]:
     """Memoised so the node is created once, on first use."""
 
 
+def _is_count(value: object) -> bool:
+    """A non-negative integer. Takes `object` because cursors may come from untrusted storage."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def _to_fn[S, E](like: NodeLike[S, E, Any]) -> NodeFn[S, E, Any]:
     run = getattr(like, "run", None)
     return cast("NodeFn[S, E, Any]", run if run is not None else like)
@@ -119,26 +139,93 @@ class Graph[S, E]:
             slot.fn = _to_fn(loaded)
         return slot.fn
 
+    def cursor(self, input: S) -> Cursor[S]:
+        """A fresh :class:`Cursor` at the entry node."""
+        return Cursor(self._entry, input, 0)
+
+    def _check_cursor(self, cursor: Cursor[S]) -> _Slot[S, E]:
+        """Reject a cursor that does not fit this graph; return its node's slot."""
+        slot = self._slots.get(cursor.node)
+        if slot is None:
+            raise ValueError(f"unknown node '{cursor.node}'")
+        if not _is_count(cursor.steps):
+            raise ValueError(f"invalid cursor steps {cursor.steps!r}")
+        return slot
+
+    async def step(self, cursor: Cursor[S], env: E) -> StepResult[S]:
+        """Execute a single node from `cursor`.
+
+        Nodes are loaded lazily, the first time they are reached. A failed load is not
+        memoised, so retrying on the same graph retries the loader.
+        """
+        slot = self._check_cursor(cursor)
+        fn = await self._load(slot)
+        output, outcome = await settle(fn(cursor.state, env))
+        steps = cursor.steps + 1
+
+        if outcome not in slot.on:
+            raise RuntimeError(f"node '{cursor.node}' returned undeclared outcome '{outcome}'")
+        target = slot.on[outcome]
+        if target is None:
+            exit_ = Exit(state=output, last_node=cursor.node, outcome=str(outcome), steps=steps)
+            return Done(exit_)
+        return Next(Cursor(target, output, steps), cursor.node, str(outcome))
+
+    async def resume(
+        self,
+        start: Cursor[S],
+        env: E,
+        *,
+        stop: asyncio.Event | None = None,
+        max_steps: int | None = None,
+        on_step: OnStep[S] | None = None,
+    ) -> ResumeResult[S]:
+        """Run from `start` until :data:`END` or a cooperative pause.
+
+        Pauses cleanly, before the next node, once any of these asks for it (a node
+        that is already running always finishes):
+
+        - `stop`: the event is set.
+        - `max_steps`: this call has run that many nodes (non-negative; ``None`` = no limit).
+        - `on_step`: the checkpoint hook returned ``False``.
+
+        Checkpoints happen only between completed nodes, so a crash mid-node replays that
+        node from its saved cursor: each node runs at least once, not exactly once.
+        """
+        self._check_cursor(start)
+        if max_steps is not None and not _is_count(max_steps):
+            raise ValueError(f"max_steps must be a non-negative integer or None, got {max_steps!r}")
+        cursor = start
+        executed = 0
+
+        while True:
+            if (stop is not None and stop.is_set()) or (
+                max_steps is not None and executed >= max_steps
+            ):
+                return Paused(cursor)
+
+            res = await self.step(cursor, env)
+            executed += 1
+
+            keep_going: bool | None = None
+            if on_step is not None:
+                hook = on_step(res)
+                keep_going = await hook if inspect.isawaitable(hook) else hook
+            if isinstance(res, Done):
+                return res
+            cursor = res.cursor
+            if keep_going is False:
+                return Paused(cursor)
+
     async def run(self, input: S, env: E) -> Exit[S]:
         """Run from the entry node until an outcome routed to :data:`END`.
 
         Nodes are loaded lazily, the first time they are reached. Iterative, so
         self-looping graphs never hit the recursion limit.
         """
-        current = self._entry
-        state = input
-        steps = 0
-
+        cursor = self.cursor(input)
         while True:
-            slot = self._slots[current]
-            fn = await self._load(slot)
-            output, outcome = await settle(fn(state, env))
-            steps += 1
-
-            if outcome not in slot.on:
-                raise RuntimeError(f"node '{current}' returned undeclared outcome '{outcome}'")
-            target = slot.on[outcome]
-            if target is None:
-                return Exit(state=output, last_node=current, outcome=str(outcome), steps=steps)
-            state = output
-            current = target
+            res = await self.step(cursor, env)
+            if isinstance(res, Done):
+                return res.exit
+            cursor = res.cursor

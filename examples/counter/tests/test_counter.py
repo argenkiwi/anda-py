@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from anda import settle
-from anda_counter.main import TICK_S, counter_graph
+from anda_counter.graph import TICK_S, counter_graph
 from anda_counter.nodes.stop import stop_node
 from anda_counter.state import State
 from anda_shared import DEFAULT_START, MAX_VALUE, ScriptedEnv
