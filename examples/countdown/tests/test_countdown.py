@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from anda import settle
-from anda_countdown.main import TICK_S, countdown_graph
+from anda_countdown.graph import TICK_S, countdown_graph
 from anda_countdown.nodes.step import step_node
 from anda_countdown.state import State
 from anda_shared import ScriptedEnv

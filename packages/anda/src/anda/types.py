@@ -9,12 +9,19 @@ from typing import Protocol
 
 __all__ = [
     "BuildError",
+    "Cursor",
+    "Done",
     "Exit",
+    "Next",
     "Node",
     "NodeFn",
     "NodeLike",
     "NodeLoader",
     "NodeResult",
+    "OnStep",
+    "Paused",
+    "ResumeResult",
+    "StepResult",
 ]
 
 type NodeResult[S, O: str] = tuple[S, O] | Awaitable[tuple[S, O]]
@@ -54,6 +61,66 @@ class Exit[S]:
     """The outcome (routed to ``END``) that ended the program."""
     steps: int
     """How many node executions happened."""
+
+
+@dataclass(frozen=True, slots=True)
+class Cursor[S]:
+    """Execution position between node steps.
+
+    Serialisable only if `S` is plain data: a class instance loses its type (methods,
+    properties) when stored as JSON, so rebuild such state before passing a stored cursor
+    to :meth:`Graph.step` or :meth:`Graph.resume`.
+    """
+
+    node: str
+    """Name of the next node to execute."""
+    state: S
+    """Input state to pass to `node`."""
+    steps: int
+    """Cumulative number of node executions completed so far."""
+
+
+@dataclass(frozen=True, slots=True)
+class Done[S]:
+    """The program reached ``END``."""
+
+    exit: Exit[S]
+
+
+@dataclass(frozen=True, slots=True)
+class Next[S]:
+    """A node ran and the program moves on to `cursor`."""
+
+    cursor: Cursor[S]
+    last_node: str
+    """Name of the node that just ran."""
+    outcome: str
+    """The outcome it produced."""
+
+
+@dataclass(frozen=True, slots=True)
+class Paused[S]:
+    """:meth:`Graph.resume` stopped cleanly before the next node; continue from `cursor`."""
+
+    cursor: Cursor[S]
+
+
+type StepResult[S] = Done[S] | Next[S]
+"""Result of :meth:`Graph.step`."""
+
+type ResumeResult[S] = Done[S] | Paused[S]
+"""Result of :meth:`Graph.resume`."""
+
+type OnStep[S] = Callable[[StepResult[S]], bool | Awaitable[bool | None] | None]
+"""Checkpoint hook for :meth:`Graph.resume`, awaited after each node, before the next starts.
+
+Use it to persist `result.cursor` (or clean up on :class:`Done`). Returning ``False`` pauses
+cleanly after the checkpoint.
+
+If it raises, `resume` raises that error even though the node has already run. Treat the
+last persisted cursor as current: recovering from it replays that node, so its side effects
+should be idempotent.
+"""
 
 
 class BuildError(Exception):
